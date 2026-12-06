@@ -1,3 +1,4 @@
+pub mod completion;
 pub mod input;
 pub mod render;
 pub mod selector;

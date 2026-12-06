@@ -216,12 +216,17 @@ fn test_minimal_ui_selector_and_slash_candidates_render_cleanly() {
         is_self: false,
     });
 
-    for ch in "正在输入消息...".chars() {
-        state.input.insert_char(ch);
-    }
+    // 输入 `/` 触发候选栏渲染
+    state.input.set_text("/");
     term_normal
         .draw(|f| draw_minimal_ui(f, &mut state))
-        .expect("draw chat 90x24");
+        .expect("draw chat with slash candidates");
+
+    // 输入 `/nick ` 触发单行参数提示渲染
+    state.input.set_text("/nick ");
+    term_normal
+        .draw(|f| draw_minimal_ui(f, &mut state))
+        .expect("draw chat with argument hint");
 
     // 极端窄矮窗口 (20x2) 自适应折叠渲染不崩溃
     let mut term_tiny = Terminal::new(TestBackend::new(20, 2)).unwrap();

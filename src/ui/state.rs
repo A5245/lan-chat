@@ -6,6 +6,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::crypto::HandshakeRole;
 use crate::hub::{current_unix_ms, HubEvent, PeerInfo};
 use crate::protocol::MAX_CHAT_CHARS;
+use crate::ui::completion::{compute_slash_hint, SlashHintView};
 
 const MAX_HISTORY_ENTRIES: usize = 2000;
 
@@ -35,6 +36,19 @@ pub struct InputBuffer {
 impl InputBuffer {
     pub fn is_empty(&self) -> bool {
         self.chars.is_empty()
+    }
+
+    pub fn as_string(&self) -> String {
+        self.chars.iter().collect()
+    }
+
+    pub fn set_text(&mut self, text: &str) {
+        self.chars = text
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_CHAT_CHARS)
+            .collect();
+        self.cursor = self.chars.len();
     }
 
     pub fn insert_char(&mut self, ch: char) {
@@ -162,6 +176,8 @@ pub struct UiState {
     pub scanning: bool,
     pub entries: VecDeque<ChatEntry>,
     pub input: InputBuffer,
+    pub candidate_index: usize,
+    pub tab_cycle_prefix: Option<String>,
     pub scroll_from_bottom: usize,
     pub unread_while_scrolled: usize,
 }
@@ -175,11 +191,25 @@ impl UiState {
             scanning: true,
             entries: VecDeque::with_capacity(128),
             input: InputBuffer::default(),
+            candidate_index: 0,
+            tab_cycle_prefix: None,
             scroll_from_bottom: 0,
             unread_while_scrolled: 0,
         };
-        state.push_system("已启用 Noise 加密通信，正在探测内网节点（输入 /help 查看命令）");
+        state.push_system("已启用 Noise 加密通信，正在探测内网节点（输入 / 触发命令补全与候选）");
         state
+    }
+
+    /// 重置命令补全选择状态（在普通文本编辑后调用）
+    pub fn reset_completion_state(&mut self) {
+        self.candidate_index = 0;
+        self.tab_cycle_prefix = None;
+    }
+
+    /// 获取当前输入框对应的斜杠命令候选或参数提示视图
+    pub fn slash_hint_view(&self) -> SlashHintView {
+        let raw = self.input.as_string();
+        compute_slash_hint(&raw, self.tab_cycle_prefix.as_deref(), self.candidate_index)
     }
 
     pub fn push_system(&mut self, msg: impl Into<String>) {
