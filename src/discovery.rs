@@ -28,6 +28,52 @@ pub struct LocalInterface {
     pub prefix_len: u8,
 }
 
+impl LocalInterface {
+    /// 计算该网口对应的实际扫描网段 CIDR、探测主机数以及是否由大网段裁剪而来
+    pub fn scan_subnet_summary(&self) -> (String, usize, bool) {
+        let clamped_prefix = self.prefix_len.clamp(24, 32);
+        let clamped = self.prefix_len < 24;
+        if clamped_prefix == 32 {
+            return (format!("{}/32", self.ip), 1, clamped);
+        }
+        if clamped_prefix == 31 {
+            let base = Ipv4Addr::from(u32::from(self.ip) & !1u32);
+            return (format!("{base}/31"), 2, clamped);
+        }
+        let host_bits = 32 - clamped_prefix;
+        let mask = !0u32 << host_bits;
+        let network = Ipv4Addr::from(u32::from(self.ip) & mask);
+        let host_count = ((1u32 << host_bits) - 2) as usize;
+        (format!("{network}/{clamped_prefix}"), host_count, clamped)
+    }
+}
+
+/// 启动时供用户多选勾选的网口候选条目
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceCandidate {
+    pub iface: LocalInterface,
+    pub is_virtual: bool,
+    pub scan_cidr: String,
+    pub host_count: usize,
+    pub clamped_from_large: bool,
+    pub selected: bool,
+}
+
+impl InterfaceCandidate {
+    pub fn from_interface(iface: LocalInterface) -> Self {
+        let is_virtual = is_virtual_interface_name(&iface.name);
+        let (scan_cidr, host_count, clamped_from_large) = iface.scan_subnet_summary();
+        Self {
+            iface,
+            is_virtual,
+            scan_cidr,
+            host_count,
+            clamped_from_large,
+            selected: !is_virtual,
+        }
+    }
+}
+
 /// 判断网卡名是否属于三端常见的容器网桥、VPN 隧道或系统虚拟接口
 pub fn is_virtual_interface_name(name: &str) -> bool {
     let lower = name.to_lowercase();
@@ -87,18 +133,52 @@ pub fn netmask_to_prefix(mask: Ipv4Addr) -> u8 {
     u32::from(mask).leading_ones() as u8
 }
 
-/// 枚举本机物理局域网接口（及所有本机拥有的 IPv4 地址集合，用于防自连排除）
-pub fn discover_local_interfaces(
-    interface_filter: Option<&str>,
-) -> (Vec<LocalInterface>, HashSet<Ipv4Addr>) {
+/// 枚举本机全部可用于探测的外部 IPv4 网口候选（物理网卡排前且默认勾选，虚拟/隧道网卡排后默认不勾选）
+pub fn list_interface_candidates() -> Vec<InterfaceCandidate> {
+    let (raw_ifaces, _) = enumerate_all_ipv4_interfaces();
+    let mut candidates: Vec<InterfaceCandidate> = raw_ifaces
+        .into_iter()
+        .map(InterfaceCandidate::from_interface)
+        .collect();
+    candidates.sort_by(|a, b| {
+        a.is_virtual
+            .cmp(&b.is_virtual)
+            .then_with(|| a.iface.name.cmp(&b.iface.name))
+            .then_with(|| a.iface.ip.cmp(&b.iface.ip))
+    });
+    candidates
+}
+
+/// 根据命令行 `--interface` 过滤条件解析默认启用的网口列表（未传过滤条件时自动选用全部物理网卡）
+pub fn resolve_configured_interfaces(filters: &[String]) -> Vec<LocalInterface> {
+    let candidates = list_interface_candidates();
+    if filters.is_empty() {
+        return candidates
+            .into_iter()
+            .filter(|c| !c.is_virtual)
+            .map(|c| c.iface)
+            .collect();
+    }
+
+    let lower_filters: Vec<String> = filters.iter().map(|f| f.to_lowercase()).collect();
+    candidates
+        .into_iter()
+        .filter(|c| {
+            let lower_name = c.iface.name.to_lowercase();
+            lower_filters.iter().any(|flt| lower_name.contains(flt))
+        })
+        .map(|c| c.iface)
+        .collect()
+}
+
+fn enumerate_all_ipv4_interfaces() -> (Vec<LocalInterface>, HashSet<Ipv4Addr>) {
     let mut usable = Vec::new();
+    let mut seen_pairs = HashSet::new();
     let mut all_local_ips = HashSet::from([Ipv4Addr::LOCALHOST]);
 
     let Ok(addrs) = if_addrs::get_if_addrs() else {
         return (usable, all_local_ips);
     };
-
-    let filter_lower = interface_filter.map(|s| s.to_lowercase());
 
     for iface in addrs {
         let IfAddr::V4(ref v4) = iface.addr else {
@@ -110,12 +190,7 @@ pub fn discover_local_interfaces(
         if iface.is_loopback() || !is_usable_lan_ipv4(ip) {
             continue;
         }
-
-        if let Some(ref flt) = filter_lower {
-            if !iface.name.to_lowercase().contains(flt) {
-                continue;
-            }
-        } else if is_virtual_interface_name(&iface.name) {
+        if !seen_pairs.insert((iface.name.clone(), ip)) {
             continue;
         }
 
@@ -130,10 +205,12 @@ pub fn discover_local_interfaces(
     (usable, all_local_ips)
 }
 
-/// 获取用于顶栏展示的首选本机局域网 IP（若无可用物理网卡则回退至 127.0.0.1）
-pub fn detect_primary_display_ip(interface_filter: Option<&str>) -> Ipv4Addr {
-    let (ifaces, _) = discover_local_interfaces(interface_filter);
-    ifaces.first().map(|i| i.ip).unwrap_or(Ipv4Addr::LOCALHOST)
+/// 获取用于顶栏展示的首选本机局域网 IP（优先取已选网口首项，否则回退至 127.0.0.1）
+pub fn select_display_ip(selected_ifaces: &[LocalInterface]) -> Ipv4Addr {
+    selected_ifaces
+        .first()
+        .map(|i| i.ip)
+        .unwrap_or(Ipv4Addr::LOCALHOST)
 }
 
 /// 根据参考 IP 与前缀长度展开待探测主机列表
@@ -173,9 +250,16 @@ pub fn parse_cidr_targets(cidr: &str) -> anyhow::Result<Vec<Ipv4Addr>> {
     }
 }
 
-/// 生成单轮扫描的完整有序目标集合（去重、排除自身监听地址、优先探测回环以秒连同机多实例）
-pub fn build_scan_targets(config: &AppConfig, local_listen_port: u16) -> Vec<SocketAddr> {
-    let (ifaces, all_local_ips) = discover_local_interfaces(config.interface.as_deref());
+/// 生成单轮扫描的完整有序目标集合（基于已选网口或 `--cidr` 展开，去重并排除自身监听地址）
+pub fn build_scan_targets(
+    config: &AppConfig,
+    selected_ifaces: &[LocalInterface],
+    local_listen_port: u16,
+) -> Vec<SocketAddr> {
+    let (_, mut all_local_ips) = enumerate_all_ipv4_interfaces();
+    for iface in selected_ifaces {
+        all_local_ips.insert(iface.ip);
+    }
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
 
@@ -197,7 +281,7 @@ pub fn build_scan_targets(config: &AppConfig, local_listen_port: u16) -> Vec<Soc
         }
     }
 
-    // 2. 确定局域网远端主机列表（手动 --cidr 优先，否则自动枚举网卡）
+    // 2. 确定局域网远端主机列表（手动 --cidr 优先，否则使用用户勾选的网口识别网段）
     let mut lan_hosts = Vec::new();
     if !config.cidr.is_empty() {
         for cidr in &config.cidr {
@@ -206,7 +290,7 @@ pub fn build_scan_targets(config: &AppConfig, local_listen_port: u16) -> Vec<Soc
             }
         }
     } else {
-        for iface in &ifaces {
+        for iface in selected_ifaces {
             lan_hosts.extend(expand_ipv4_hosts(iface.ip, iface.prefix_len, 24));
         }
     }
@@ -435,7 +519,7 @@ mod tests {
             cidr: vec!["192.168.99.10/32".to_string()],
             ..Default::default()
         };
-        let targets = build_scan_targets(&cfg, 17891);
+        let targets = build_scan_targets(&cfg, &[], 17891);
         assert!(
             !targets.contains(&SocketAddr::from(([127, 0, 0, 1], 17891))),
             "must exclude own loopback listen port"

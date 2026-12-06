@@ -150,6 +150,10 @@ pub fn parse_slash_command(cmd_line: &str, state: &mut UiState) -> InputAction {
                 InputAction::Command(UiCommand::UpdateNick(rest.to_string()))
             }
         }
+        "/net" | "/if" => {
+            state.snap_to_bottom();
+            InputAction::Command(UiCommand::RequestNetInfo)
+        }
         "/clear" | "/c" => {
             state.clear_history();
             InputAction::Redraw

@@ -69,9 +69,13 @@ pub struct AppConfig {
     #[arg(short, long)]
     pub cidr: Vec<String>,
 
-    /// 仅使用名称包含该关键字的网卡进行网段发现
+    /// 仅使用名称包含指定关键字的网卡进行网段发现（可多次指定，指定后跳过交互选择）
     #[arg(short, long)]
-    pub interface: Option<String>,
+    pub interface: Vec<String>,
+
+    /// 跳过启动时的网口多选界面，自动选用所有识别到的物理局域网网卡
+    #[arg(long, default_value_t = false)]
+    pub auto: bool,
 
     /// 禁用对本机 127.0.0.1 端口区间的探测
     #[arg(long, default_value_t = false)]
@@ -90,7 +94,8 @@ impl Default for AppConfig {
             name: None,
             secret: DEFAULT_ROOM_SECRET.to_string(),
             cidr: Vec::new(),
-            interface: None,
+            interface: Vec::new(),
+            auto: false,
             no_loopback: false,
             scan_all_ports: false,
         }

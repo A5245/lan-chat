@@ -7,11 +7,13 @@ use ratatui::Terminal;
 use tokio::sync::{mpsc, watch};
 
 use lan_chat::config::AppConfig;
+use lan_chat::discovery::{InterfaceCandidate, LocalInterface};
 use lan_chat::hub::{ChatHub, HubEvent, HubParams, UiCommand};
 use lan_chat::identity::NodeIdentity;
 use lan_chat::net::listener::run_inbound_listener;
 use lan_chat::net::socket::bind_listener_in_range;
 use lan_chat::ui::render::draw_minimal_ui;
+use lan_chat::ui::selector::{draw_interface_selector, InterfaceSelectorState};
 use lan_chat::ui::state::UiState;
 
 struct TestNode {
@@ -29,7 +31,8 @@ impl TestNode {
             secret: secret.to_string(),
             // 仅扫描回环端口区间，避免集成测试向宿主机物理网段发包
             cidr: vec!["127.0.0.1/32".to_string()],
-            interface: None,
+            interface: Vec::new(),
+            auto: true,
             no_loopback: false,
             scan_all_ports: false,
         };
@@ -55,6 +58,7 @@ impl TestNode {
 
         let hub = ChatHub::new(HubParams {
             config,
+            selected_interfaces: Vec::new(),
             identity,
             local_listen_port: listen_port,
             shared_username,
@@ -162,7 +166,6 @@ async fn test_three_node_encrypted_mesh_with_duplicate_usernames_and_rogue_rejec
         "cyclic mesh must never deliver duplicate chat frames"
     );
 
-    // 验证未授权节点直连数量始终为 0
     rogue.ui_tx.send(UiCommand::RequestPeers).await.unwrap();
 
     node_a.shutdown();
@@ -172,7 +175,34 @@ async fn test_three_node_encrypted_mesh_with_duplicate_usernames_and_rogue_rejec
 }
 
 #[test]
-fn test_minimal_ui_renders_across_normal_and_tiny_viewports() {
+fn test_minimal_ui_selector_and_slash_candidates_render_cleanly() {
+    // 1. 验证启动网口多选与网段识别界面渲染
+    let selector = InterfaceSelectorState::new(
+        "星河水豚".to_string(),
+        17890,
+        17890,
+        5,
+        true,
+        vec![
+            InterfaceCandidate::from_interface(LocalInterface {
+                name: "wlan0".to_string(),
+                ip: Ipv4Addr::new(192, 168, 1, 23),
+                prefix_len: 24,
+            }),
+            InterfaceCandidate::from_interface(LocalInterface {
+                name: "docker0".to_string(),
+                ip: Ipv4Addr::new(172, 17, 0, 1),
+                prefix_len: 16,
+            }),
+        ],
+    );
+
+    let mut term_normal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    term_normal
+        .draw(|f| draw_interface_selector(f, &selector))
+        .expect("draw selector 90x24");
+
+    // 2. 验证聊天界面 `/` 命令候选面板与极小窗口自适应渲染
     let mut state = UiState::new("星河水豚".to_string(), "192.168.1.23:17890".to_string());
     state.apply_hub_event(HubEvent::PeerConnected {
         username: "快乐企鹅".to_string(),
@@ -185,15 +215,13 @@ fn test_minimal_ui_renders_across_normal_and_tiny_viewports() {
         timestamp_ms: 1_700_000_000_000,
         is_self: false,
     });
+
     for ch in "正在输入消息...".chars() {
         state.input.insert_char(ch);
     }
-
-    // 标准 80x24 视口渲染
-    let mut term_normal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     term_normal
         .draw(|f| draw_minimal_ui(f, &mut state))
-        .expect("draw 80x24");
+        .expect("draw chat 90x24");
 
     // 极端窄矮窗口 (20x2) 自适应折叠渲染不崩溃
     let mut term_tiny = Terminal::new(TestBackend::new(20, 2)).unwrap();

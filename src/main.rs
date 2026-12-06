@@ -6,13 +6,16 @@ use clap::Parser;
 use tokio::sync::{mpsc, watch};
 
 use lan_chat::config::AppConfig;
-use lan_chat::discovery::detect_primary_display_ip;
+use lan_chat::discovery::{
+    list_interface_candidates, resolve_configured_interfaces, select_display_ip, LocalInterface,
+};
 use lan_chat::hub::{ChatHub, HubParams};
 use lan_chat::identity::{generate_random_username, NodeIdentity};
 use lan_chat::net::listener::run_inbound_listener;
 use lan_chat::net::socket::bind_listener_in_range;
 use lan_chat::protocol::sanitize_username;
-use lan_chat::ui::{install_terminal_panic_hook, run_minimal_ui};
+use lan_chat::ui::selector::InterfaceSelectorState;
+use lan_chat::ui::{install_terminal_panic_hook, TerminalSession};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -39,19 +42,46 @@ async fn main() -> anyhow::Result<()> {
             },
         )?;
 
-    let display_ip = detect_primary_display_ip(config.interface.as_deref());
-    let listen_endpoint = format!("{display_ip}:{listen_port}");
-
     install_terminal_panic_hook();
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    spawn_os_signal_watcher(shutdown_tx.clone());
+
+    let mut term =
+        TerminalSession::enter().context("极简终端界面初始化失败（请在交互式终端中运行）")?;
+
+    // 决定本次会话启用的探测网口：若未传 --cidr / --interface / --auto，则在进入聊天室前展示多选网口与网段识别页
+    let selected_interfaces: Vec<LocalInterface> = if !config.cidr.is_empty() {
+        Vec::new()
+    } else if !config.interface.is_empty() || config.auto {
+        resolve_configured_interfaces(&config.interface)
+    } else {
+        let candidates = list_interface_candidates();
+        let mut selector = InterfaceSelectorState::new(
+            username.clone(),
+            listen_port,
+            config.port,
+            config.port_span,
+            !config.no_loopback,
+            candidates,
+        );
+        match term
+            .select_interfaces(&mut selector, &mut shutdown_rx)
+            .await?
+        {
+            Some(chosen) => chosen,
+            None => return Ok(()),
+        }
+    };
+
+    let display_ip = select_display_ip(&selected_interfaces);
+    let listen_endpoint = format!("{display_ip}:{listen_port}");
+    let startup_note = build_startup_subnet_note(&config, &selected_interfaces);
 
     let shared_username = Arc::new(RwLock::new(username.clone()));
     let (verified_tx, verified_rx) = mpsc::channel(128);
     let (ui_cmd_tx, ui_cmd_rx) = mpsc::channel(128);
     let (hub_evt_tx, hub_evt_rx) = mpsc::channel(512);
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-    // 跨平台系统信号监听（Windows/Unix Ctrl+C 及 Unix SIGTERM），确保外部终止时优雅恢复终端状态
-    spawn_os_signal_watcher(shutdown_tx.clone());
 
     let listener_handle = tokio::spawn(run_inbound_listener(
         listener,
@@ -64,6 +94,7 @@ async fn main() -> anyhow::Result<()> {
 
     let hub = ChatHub::new(HubParams {
         config,
+        selected_interfaces,
         identity,
         local_listen_port: listen_port,
         shared_username,
@@ -75,21 +106,39 @@ async fn main() -> anyhow::Result<()> {
     });
     let hub_handle = tokio::spawn(hub.run());
 
-    let ui_res = run_minimal_ui(
-        username,
-        listen_endpoint,
-        ui_cmd_tx,
-        hub_evt_rx,
-        shutdown_rx,
-    )
-    .await
-    .context("极简终端界面初始化或运行失败（请在交互式终端中运行）");
+    let ui_res = term
+        .run_chat_loop(
+            username,
+            listen_endpoint,
+            Some(startup_note),
+            ui_cmd_tx,
+            hub_evt_rx,
+            shutdown_rx,
+        )
+        .await;
 
     let _ = shutdown_tx.send(true);
     let _ = hub_handle.await;
     let _ = listener_handle.await;
 
     ui_res
+}
+
+fn build_startup_subnet_note(config: &AppConfig, selected: &[LocalInterface]) -> String {
+    if !config.cidr.is_empty() {
+        return format!("已启用手动探测网段: {}", config.cidr.join(", "));
+    }
+    if selected.is_empty() {
+        return "未勾选外部局域网口，当前仅使用本机回环与入站监听".to_string();
+    }
+    let items: Vec<String> = selected
+        .iter()
+        .map(|i| {
+            let (cidr, _, _) = i.scan_subnet_summary();
+            format!("{} -> {}", i.name, cidr)
+        })
+        .collect();
+    format!("已选探测网口与识别网段: {}", items.join(" | "))
 }
 
 fn spawn_os_signal_watcher(shutdown_tx: watch::Sender<bool>) {

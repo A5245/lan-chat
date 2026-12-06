@@ -11,7 +11,8 @@ use tokio::sync::{mpsc, watch};
 use crate::config::{AppConfig, DEFAULT_CHAT_TTL, ISOLATED_RESCAN_INTERVAL, MAX_ACTIVE_PEERS};
 use crate::crypto::HandshakeRole;
 use crate::discovery::{
-    build_scan_targets, is_usable_lan_ipv4, run_port_scan, spawn_direct_connect, VerifiedConnection,
+    build_scan_targets, is_usable_lan_ipv4, run_port_scan, spawn_direct_connect, LocalInterface,
+    VerifiedConnection,
 };
 use crate::identity::{NodeId, NodeIdentity};
 use crate::net::session::{spawn_peer_session, SessionEvent, SessionHandle};
@@ -38,6 +39,7 @@ pub enum UiCommand {
     UpdateNick(String),
     TriggerScan,
     RequestPeers,
+    RequestNetInfo,
     Shutdown,
 }
 
@@ -106,6 +108,7 @@ pub fn current_unix_ms() -> u64 {
 /// 去中心化聊天网格核心状态机 Actor（单协程无锁管理所有连接、去重、PEX 与消息洪泛）
 pub struct ChatHub {
     config: AppConfig,
+    selected_interfaces: Vec<LocalInterface>,
     identity: Arc<NodeIdentity>,
     local_listen_port: u16,
     shared_username: Arc<RwLock<String>>,
@@ -130,6 +133,7 @@ pub struct ChatHub {
 /// 初始化 `ChatHub` 所需的装配参数与通信通道
 pub struct HubParams {
     pub config: AppConfig,
+    pub selected_interfaces: Vec<LocalInterface>,
     pub identity: Arc<NodeIdentity>,
     pub local_listen_port: u16,
     pub shared_username: Arc<RwLock<String>>,
@@ -148,6 +152,7 @@ impl ChatHub {
 
         Self {
             config: params.config,
+            selected_interfaces: params.selected_interfaces,
             identity: params.identity,
             local_listen_port: params.local_listen_port,
             shared_username: params.shared_username,
@@ -317,6 +322,10 @@ impl ChatHub {
                 list.sort_by_key(|p| p.listen_addr);
                 let _ = self.hub_evt_tx.try_send(HubEvent::PeerList(list));
             }
+            UiCommand::RequestNetInfo => {
+                let summary = self.format_net_info_summary();
+                let _ = self.hub_evt_tx.try_send(HubEvent::SystemInfo(summary));
+            }
             UiCommand::Shutdown => {
                 let _ = self.shutdown_tx.send(true);
                 return true;
@@ -332,7 +341,11 @@ impl ChatHub {
             peer_count: self.peers.len(),
         });
 
-        let targets = build_scan_targets(&self.config, self.local_listen_port);
+        let targets = build_scan_targets(
+            &self.config,
+            &self.selected_interfaces,
+            self.local_listen_port,
+        );
         let skip: HashSet<SocketAddr> = self.peers.values().map(|p| p.listen_addr).collect();
         let in_flight = Arc::clone(&self.in_flight_dials);
         let identity = Arc::clone(&self.identity);
@@ -659,6 +672,40 @@ impl ChatHub {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "匿名节点".to_string())
+    }
+
+    fn format_net_info_summary(&self) -> String {
+        if !self.config.cidr.is_empty() {
+            return format!(
+                "监听端口 {} | 手动指定探测网段: {}",
+                self.local_listen_port,
+                self.config.cidr.join(", ")
+            );
+        }
+        if self.selected_interfaces.is_empty() {
+            let lo = if self.config.no_loopback {
+                "已禁用"
+            } else {
+                "已启用"
+            };
+            return format!(
+                "监听端口 {} | 未启用外部局域网口（本机回环探测: {lo}）",
+                self.local_listen_port
+            );
+        }
+        let parts: Vec<String> = self
+            .selected_interfaces
+            .iter()
+            .map(|iface| {
+                let (cidr, _, _) = iface.scan_subnet_summary();
+                format!("{}({} -> {})", iface.name, iface.ip, cidr)
+            })
+            .collect();
+        format!(
+            "监听端口 {} | 已启用探测网口: {}",
+            self.local_listen_port,
+            parts.join(", ")
+        )
     }
 }
 
